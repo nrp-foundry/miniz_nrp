@@ -9,17 +9,21 @@
 //! Every decision is miniz's, in miniz's order, including the bounds of its internal buffers,
 //! which decide where blocks end: the streams are miniz's byte for byte.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+
 use crate::tables::{
     LARGE_DIST_EXTRA, LARGE_DIST_SYM, LEN_EXTRA, LEN_SYM, SMALL_DIST_EXTRA, SMALL_DIST_SYM,
 };
-use crate::{Format, Options, adler32_update};
-use core::fmt;
+use crate::{Format, Options, adler32, adler32_update, crc32_update};
 
 /// The sliding window.
-const DICT_SIZE: usize = 32 * 1024;
+pub(crate) const DICT_SIZE: usize = 32 * 1024;
 const DICT_MASK: u32 = DICT_SIZE as u32 - 1;
 const MIN_MATCH_LEN: u32 = 3;
 const MAX_MATCH_LEN: u32 = 258;
+const DICT_BUF_SIZE: usize = DICT_SIZE + MAX_MATCH_LEN as usize - 1;
 
 /// The LZ codes of a block: up to 64 KiB, a flag byte for every eight codes.
 const LZ_CODES_SIZE: usize = 64 * 1024;
@@ -66,7 +70,36 @@ impl fmt::Display for AlreadyFinished {
     }
 }
 
-impl std::error::Error for AlreadyFinished {}
+impl core::error::Error for AlreadyFinished {}
+
+/// All large fixed-size buffers of a [`Compressor`] in a single heap allocation.
+#[derive(Clone)]
+struct Buffers {
+    /// The window, followed by a copy of its first `MAX_MATCH_LEN - 1` bytes, so that a match
+    /// can be read past the end of the window without wrapping.
+    dict: [u8; DICT_BUF_SIZE],
+    /// For each window position, the previous position with the same hash.
+    chain: [u16; DICT_SIZE],
+    /// For each hash, the latest position with it.
+    hash_heads: [u16; HASH_SIZE],
+    /// A block's LZ codes: a literal is its byte, and a match three bytes (its length less 3
+    /// and its distance less 1), with a flag byte before every eight codes saying which are
+    /// matches.
+    codes: [u8; LZ_CODES_SIZE],
+}
+
+impl Buffers {
+    // Safe Rust initializes the single boxed allocation via `Box::new` (`#![forbid(unsafe_code)]`).
+    #[allow(clippy::large_stack_arrays)]
+    fn new() -> Box<Buffers> {
+        Box::new(Buffers {
+            dict: [0; DICT_BUF_SIZE],
+            chain: [0; DICT_SIZE],
+            hash_heads: [0; HASH_SIZE],
+            codes: [0; LZ_CODES_SIZE],
+        })
+    }
+}
 
 /// A compressor for input that arrives in pieces (`tdefl_compressor`).
 ///
@@ -81,36 +114,53 @@ impl std::error::Error for AlreadyFinished {}
 /// let stream = compressor.take_output();
 /// assert_eq!(decompress(&stream, 13).unwrap(), b"Hello, world!");
 /// ```
+#[derive(Clone)]
 pub struct Compressor {
     options: Options,
     /// The candidates to examine in a search, before and after a match of 32 bytes is found.
     max_probes: [u32; 2],
     adler32: u32,
+    crc32: u32,
+    total_in: u32,
+    dict_adler32: Option<u32>,
     bits: BitWriter,
-    /// The window, followed by a copy of its first `MAX_MATCH_LEN - 1` bytes, so that a match
-    /// can be read past the end of the window without wrapping.
-    dict: Vec<u8>,
-    /// For each window position, the previous position with the same hash.
-    chain: Vec<u16>,
-    /// For each hash, the latest position with it.
-    hash_heads: Vec<u16>,
+    buf: Box<Buffers>,
     /// The position of the first byte not yet parsed, and the bytes from there on in the
     /// window.
     lookahead_pos: u32,
     lookahead_len: u32,
     /// The bytes before `lookahead_pos` that matches may refer to.
     dict_len: u32,
-    lz: LzCodes,
+    lz: LzCursor,
     /// The bytes the current block covers, and the window position where it starts.
     block_len: u32,
     block_start: u32,
-    blocks_written: u32,
+    wrote_header: bool,
     /// A match held back by lazy parsing while the next position is tried.
     deferred: Option<Deferred>,
     litlen: HuffmanTable<NUM_LITLEN_SYMS>,
     dist: HuffmanTable<NUM_DIST_SYMS>,
     precode: HuffmanTable<NUM_PRECODE_SYMS>,
     finished: bool,
+}
+
+impl Default for Compressor {
+    /// A compressor with [`Options::default`].
+    fn default() -> Self {
+        Compressor::new(&Options::default())
+    }
+}
+
+impl fmt::Debug for Compressor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Compressor")
+            .field("options", &self.options)
+            .field("adler32", &self.adler32)
+            .field("crc32", &self.crc32)
+            .field("output_len", &self.bits.out.len())
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A match found at a position whose byte is `literal`, held back in case the next position
@@ -122,32 +172,123 @@ struct Deferred {
     len: u32,
 }
 
+#[inline]
+fn probes_for(options: &Options) -> [u32; 2] {
+    let probes = u32::from(options.max_probes.min(0xFFF));
+    [1 + probes.div_ceil(3), 1 + (probes >> 2).div_ceil(3)]
+}
+
 impl Compressor {
     /// A compressor that compresses with `options` (`tdefl_init`).
     #[must_use]
     pub fn new(options: &Options) -> Compressor {
-        let probes = u32::from(options.max_probes.min(0xFFF));
         Compressor {
             options: *options,
-            max_probes: [1 + probes.div_ceil(3), 1 + (probes >> 2).div_ceil(3)],
+            max_probes: probes_for(options),
             adler32: 1,
+            crc32: 0,
+            total_in: 0,
+            dict_adler32: None,
             bits: BitWriter::default(),
-            dict: vec![0; DICT_SIZE + MAX_MATCH_LEN as usize - 1],
-            chain: vec![0; DICT_SIZE],
-            hash_heads: vec![0; HASH_SIZE],
+            buf: Buffers::new(),
             lookahead_pos: 0,
             lookahead_len: 0,
             dict_len: 0,
-            lz: LzCodes::new(),
+            lz: LzCursor::new(),
             block_len: 0,
             block_start: 0,
-            blocks_written: 0,
+            wrote_header: false,
             deferred: None,
             litlen: HuffmanTable::new(),
             dist: HuffmanTable::new(),
             precode: HuffmanTable::new(),
             finished: false,
         }
+    }
+
+    /// A compressor primed with the preset dictionary `dict`.
+    ///
+    /// At most the last 32 KiB of `dict` fill the sliding window. For [`Format::Zlib`], the
+    /// header records the `FDICT` flag and the Adler-32 of the whole `dict` slice.
+    #[must_use]
+    pub fn new_with_dict(options: &Options, dict: &[u8]) -> Compressor {
+        let mut compressor = Compressor::new(options);
+        compressor.prime_dictionary(dict);
+        compressor
+    }
+
+    /// Resets the compressor to start a new stream with the same [`Options`], reusing its
+    /// allocations.
+    pub fn reset(&mut self) {
+        let options = self.options;
+        self.reset_with(&options);
+    }
+
+    /// Resets the compressor to start a new stream with `options`, reusing its allocations.
+    pub fn reset_with(&mut self, options: &Options) {
+        self.options = *options;
+        self.max_probes = probes_for(options);
+        self.adler32 = 1;
+        self.crc32 = 0;
+        self.total_in = 0;
+        self.dict_adler32 = None;
+        self.bits.clear();
+        self.buf.hash_heads.fill(0);
+        self.buf.chain.fill(0);
+        self.buf.codes[0] = 0;
+        self.lookahead_pos = 0;
+        self.lookahead_len = 0;
+        self.dict_len = 0;
+        self.lz = LzCursor::new();
+        self.block_len = 0;
+        self.block_start = 0;
+        self.wrote_header = false;
+        self.deferred = None;
+        self.litlen.counts.fill(0);
+        self.dist.counts.fill(0);
+        self.finished = false;
+    }
+
+    /// Resets the compressor to start a new stream with `options` and the preset dictionary
+    /// `dict`, reusing its allocations.
+    pub fn reset_with_dict(&mut self, options: &Options, dict: &[u8]) {
+        self.reset_with(options);
+        self.prime_dictionary(dict);
+    }
+
+    fn prime_dictionary(&mut self, dict: &[u8]) {
+        if self.options.format == Format::Zlib {
+            self.dict_adler32 = Some(adler32(dict));
+        }
+        let window_dict = &dict[dict.len().saturating_sub(DICT_SIZE)..];
+        let n = window_dict.len();
+        if n == 0 {
+            return;
+        }
+        // Start at 1 for partial windows and 32,768 for a full window so no inserted position
+        // truncates to the 0 chain sentinel in u16.
+        let start = if n < DICT_SIZE {
+            1u32
+        } else {
+            DICT_SIZE as u32
+        };
+        for (i, &byte) in window_dict.iter().enumerate() {
+            let dst = (start.wrapping_add(i as u32) & DICT_MASK) as usize;
+            self.put_in_window(dst, byte);
+        }
+        for i in 0..n.saturating_sub(2) {
+            let hash = ((u32::from(window_dict[i]) << (HASH_SHIFT * 2))
+                ^ (u32::from(window_dict[i + 1]) << HASH_SHIFT)
+                ^ u32::from(window_dict[i + 2]))
+                & (HASH_SIZE as u32 - 1);
+            self.insert(start.wrapping_add(i as u32), hash);
+        }
+        let end = start.wrapping_add(n as u32);
+        self.lookahead_pos = end;
+        self.lookahead_len = 0;
+        self.dict_len = n as u32;
+        self.block_start = end;
+        self.block_len = 0;
     }
 
     /// Compresses all of `input`, then does what `flush` asks (`tdefl_compress_buffer`).
@@ -172,16 +313,28 @@ impl Compressor {
     pub(crate) fn compress_unfinished(&mut self, input: &[u8], flush: Flush) {
         debug_assert!(!self.finished);
         self.compress_input(input, flush);
-        if self.options.format == Format::Zlib || self.options.compute_adler32 {
-            self.adler32 = adler32_update(self.adler32, input);
+        match self.options.format {
+            Format::Zlib => self.adler32 = adler32_update(self.adler32, input),
+            Format::Gzip => {
+                self.crc32 = crc32_update(self.crc32, input);
+                if self.options.compute_adler32 {
+                    self.adler32 = adler32_update(self.adler32, input);
+                }
+            }
+            Format::Raw => {
+                if self.options.compute_adler32 {
+                    self.adler32 = adler32_update(self.adler32, input);
+                }
+            }
         }
+        self.total_in = self.total_in.wrapping_add(input.len() as u32);
         if flush != Flush::None {
             debug_assert_eq!(self.lookahead_len, 0);
             self.flush_block(flush);
             self.finished = flush == Flush::Finish;
             if flush == Flush::Full {
-                self.hash_heads.fill(0);
-                self.chain.fill(0);
+                self.buf.hash_heads.fill(0);
+                self.buf.chain.fill(0);
                 self.dict_len = 0;
             }
         }
@@ -200,16 +353,35 @@ impl Compressor {
     }
 
     /// Takes the compressed bytes made so far.
+    #[must_use]
     pub fn take_output(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.bits.out)
+        core::mem::take(&mut self.bits.out)
+    }
+
+    /// Swaps the internal output buffer with `out` so callers can reuse an allocation.
+    pub(crate) fn swap_output(&mut self, out: &mut Vec<u8>) {
+        core::mem::swap(&mut self.bits.out, out);
+    }
+
+    /// Clears the output buffer while keeping its allocated capacity.
+    #[cfg(feature = "std")]
+    pub(crate) fn clear_output(&mut self) {
+        self.bits.out.clear();
     }
 
     /// The Adler-32 checksum of the input so far (`tdefl_get_adler32`): computed for zlib
-    /// streams, and for raw DEFLATE when [`Options::compute_adler32`] asks for it, and 1
-    /// otherwise.
+    /// streams, and for raw DEFLATE or gzip when [`Options::compute_adler32`] asks for it, and
+    /// 1 otherwise.
     #[must_use]
     pub fn adler32(&self) -> u32 {
         self.adler32
+    }
+
+    /// The CRC-32 checksum of the input so far: computed for [`Format::Gzip`] streams, and 0
+    /// otherwise.
+    #[must_use]
+    pub fn crc32(&self) -> u32 {
+        self.crc32
     }
 
     /// Takes the input into the window and parses it into LZ codes, writing blocks as the code
@@ -249,8 +421,8 @@ impl Compressor {
             self.lookahead_len += n as u32;
             let mut dst = (end & DICT_MASK) as usize;
             let mut ins_pos = end.wrapping_sub(2);
-            let mut hash = (u32::from(self.dict[(ins_pos & DICT_MASK) as usize]) << HASH_SHIFT)
-                ^ u32::from(self.dict[(ins_pos.wrapping_add(1) & DICT_MASK) as usize]);
+            let mut hash = (u32::from(self.buf.dict[(ins_pos & DICT_MASK) as usize]) << HASH_SHIFT)
+                ^ u32::from(self.buf.dict[(ins_pos.wrapping_add(1) & DICT_MASK) as usize]);
             for &c in taken {
                 self.put_in_window(dst, c);
                 hash = ((hash << HASH_SHIFT) ^ u32::from(c)) & (HASH_SIZE as u32 - 1);
@@ -274,10 +446,11 @@ impl Compressor {
                         .lookahead_pos
                         .wrapping_add(self.lookahead_len - 1)
                         .wrapping_sub(2);
-                    let hash = ((u32::from(self.dict[(ins_pos & DICT_MASK) as usize])
+                    let hash = ((u32::from(self.buf.dict[(ins_pos & DICT_MASK) as usize])
                         << (HASH_SHIFT * 2))
-                        ^ (u32::from(self.dict[(ins_pos.wrapping_add(1) & DICT_MASK) as usize])
-                            << HASH_SHIFT)
+                        ^ (u32::from(
+                            self.buf.dict[(ins_pos.wrapping_add(1) & DICT_MASK) as usize],
+                        ) << HASH_SHIFT)
                         ^ u32::from(c))
                         & (HASH_SIZE as u32 - 1);
                     self.insert(ins_pos, hash);
@@ -289,16 +462,18 @@ impl Compressor {
 
     #[inline]
     fn put_in_window(&mut self, at: usize, byte: u8) {
-        self.dict[at] = byte;
+        self.buf.dict[at & DICT_MASK as usize] = byte;
         if at < MAX_MATCH_LEN as usize - 1 {
-            self.dict[DICT_SIZE + at] = byte;
+            self.buf.dict[DICT_SIZE + at] = byte;
         }
     }
 
     #[inline]
     fn insert(&mut self, pos: u32, hash: u32) {
-        self.chain[(pos & DICT_MASK) as usize] = self.hash_heads[hash as usize];
-        self.hash_heads[hash as usize] = pos as u16;
+        let idx = (pos & DICT_MASK) as usize;
+        let h = (hash as usize) & (HASH_SIZE - 1);
+        self.buf.chain[idx] = self.buf.hash_heads[h];
+        self.buf.hash_heads[h] = pos as u16;
     }
 
     /// Parses the position at the start of the lookahead, and gives back how many bytes to
@@ -309,9 +484,10 @@ impl Compressor {
         let (mut dist, mut len) = (0, self.deferred.map_or(MIN_MATCH_LEN - 1, |d| d.len));
         if options.rle_matches || options.force_raw_blocks {
             if self.dict_len != 0 && !options.force_raw_blocks {
-                let previous = self.dict[(cur_pos.wrapping_sub(1) & DICT_MASK) as usize];
+                let previous = self.buf.dict[(cur_pos.wrapping_sub(1) & DICT_MASK) as usize];
                 let at = cur_pos as usize;
-                len = self.dict[at..at + self.lookahead_len as usize]
+                let max_len = (self.lookahead_len as usize).min(MAX_MATCH_LEN as usize);
+                len = self.buf.dict[at..at + max_len]
                     .iter()
                     .take_while(|&&b| b == previous)
                     .count() as u32;
@@ -326,12 +502,12 @@ impl Compressor {
         }
         // A three-byte match far back costs more than its literals.
         if (len == MIN_MATCH_LEN && dist >= 8 * 1024)
-            || cur_pos == dist
+            || (self.dict_adler32.is_none() && cur_pos == dist)
             || (options.filter_matches && len <= 5)
         {
             (dist, len) = (0, 0);
         }
-        let byte = self.dict[cur_pos as usize];
+        let byte = self.buf.dict[cur_pos as usize];
         match self.deferred {
             Some(deferred) if len > deferred.len => {
                 // The next position has the longer match: the deferred one's byte goes out as
@@ -379,16 +555,16 @@ impl Compressor {
     #[inline]
     fn find_match(&self, mut best_dist: u32, mut best_len: u32) -> (u32, u32) {
         let lookahead_pos = self.lookahead_pos;
-        let (max_dist, max_len) = (self.dict_len, self.lookahead_len);
-        debug_assert!(max_len <= MAX_MATCH_LEN);
-        if max_len <= best_len {
+        let (max_dist, max_len) = (self.dict_len, self.lookahead_len.min(MAX_MATCH_LEN));
+        if max_len <= best_len || best_len == 0 {
             return (best_dist, best_len);
         }
-        let window = &self.dict[..];
+        let window = &self.buf.dict;
+        let chain = &self.buf.chain;
         let pos = (lookahead_pos & DICT_MASK) as usize;
         let mut probe_pos = pos;
         let mut probes_left = self.max_probes[usize::from(best_len >= 32)];
-        // The two bytes a longer match must have at the end of the best length so far.
+        // `pos <= 32767` and `1 <= best_len < max_len <= 258`, so `pos + best_len < 33025`.
         let mut end_byte = window[pos + best_len as usize];
         let mut before_end = window[pos + best_len as usize - 1];
         loop {
@@ -400,7 +576,7 @@ impl Compressor {
                     return (best_dist, best_len);
                 }
                 for _ in 0..3 {
-                    let next = u32::from(self.chain[probe_pos]);
+                    let next = u32::from(chain[probe_pos & DICT_MASK as usize]);
                     if next == 0 {
                         return (best_dist, best_len);
                     }
@@ -409,8 +585,10 @@ impl Compressor {
                         return (best_dist, best_len);
                     }
                     probe_pos = (next & DICT_MASK) as usize;
-                    if window[probe_pos + best_len as usize] == end_byte
-                        && window[probe_pos + best_len as usize - 1] == before_end
+                    let bl = best_len as usize;
+                    if bl < MAX_MATCH_LEN as usize
+                        && window[probe_pos + bl] == end_byte
+                        && window[probe_pos + bl - 1] == before_end
                     {
                         break 'probe dist;
                     }
@@ -419,13 +597,12 @@ impl Compressor {
             if dist == 0 {
                 return (best_dist, best_len);
             }
-            let len = common_prefix(
-                &window[pos..pos + max_len as usize],
-                &window[probe_pos..probe_pos + max_len as usize],
-            ) as u32;
+            let ml = max_len as usize;
+            let len =
+                common_prefix(&window[pos..pos + ml], &window[probe_pos..probe_pos + ml]) as u32;
             if len > best_len {
                 (best_dist, best_len) = (dist, len);
-                if len == max_len {
+                if len >= max_len {
                     return (best_dist, best_len);
                 }
                 end_byte = window[pos + len as usize];
@@ -437,7 +614,7 @@ impl Compressor {
     #[inline]
     fn record_literal(&mut self, literal: u8) {
         self.block_len += 1;
-        self.lz.push_literal(literal);
+        self.lz.push_literal(&mut self.buf.codes, literal);
         self.litlen.count(usize::from(literal));
     }
 
@@ -446,7 +623,8 @@ impl Compressor {
         debug_assert!(len >= MIN_MATCH_LEN && (1..=DICT_SIZE as u32).contains(&dist));
         self.block_len += len;
         let (len, dist) = (len - MIN_MATCH_LEN, dist - 1);
-        self.lz.push_match(len as u8, dist as u16);
+        self.lz
+            .push_match(&mut self.buf.codes, len as u8, dist as u16);
         self.dist.count(dist_symbol(dist as u16).0);
         self.litlen.count(usize::from(LEN_SYM[len as usize]));
     }
@@ -456,16 +634,38 @@ impl Compressor {
         // A stored block needs the whole block still in the window.
         let can_store = self.lookahead_pos.wrapping_sub(self.block_start) <= self.dict_len;
         let store = self.options.force_raw_blocks && can_store;
-        self.bits.limit = self.bits.out.len() + BLOCK_OUT_SIZE - 16;
         self.bits.out.reserve(BLOCK_OUT_SIZE);
-        self.lz.close();
+        self.bits.limit = self.bits.out.len() + BLOCK_OUT_SIZE - 16;
+        self.lz.close(&mut self.buf.codes);
 
-        if self.options.format == Format::Zlib && self.blocks_written == 0 {
-            let cmf = 0x78;
-            let header = cmf << 8 | self.options.header_level() << 6;
-            let flg = (header + 31 - header % 31) & 0xFF;
-            self.bits.write(cmf, 8);
-            self.bits.write(flg, 8);
+        if !self.wrote_header {
+            match self.options.format {
+                Format::Zlib => {
+                    let cmf = 0x78;
+                    let fdict = u32::from(self.dict_adler32.is_some()) << 5;
+                    let header = cmf << 8 | self.options.header_level() << 6 | fdict;
+                    let flg = (header + 31 - header % 31) & 0xFF;
+                    self.bits.write(cmf, 8);
+                    self.bits.write(flg, 8);
+                    if let Some(dict_id) = self.dict_adler32 {
+                        for byte in dict_id.to_be_bytes() {
+                            self.bits.write(u32::from(byte), 8);
+                        }
+                    }
+                }
+                Format::Gzip => {
+                    let xfl = match self.options.header_level() {
+                        0 => 4u8,
+                        3 => 2,
+                        _ => 0,
+                    };
+                    for byte in [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, xfl, 0xFF] {
+                        self.bits.write(u32::from(byte), 8);
+                    }
+                }
+                Format::Raw => {}
+            }
+            self.wrote_header = true;
         }
 
         self.bits.write(u32::from(flush == Flush::Finish), 1);
@@ -487,22 +687,37 @@ impl Compressor {
             self.bits.write(!len & 0xFFFF, 16);
             let start = (self.block_start & DICT_MASK) as usize;
             let first = (len as usize).min(DICT_SIZE - start);
-            self.bits.write_aligned(&self.dict[start..start + first]);
-            self.bits.write_aligned(&self.dict[..len as usize - first]);
+            self.bits
+                .write_aligned(&self.buf.dict[start..start + first]);
+            self.bits
+                .write_aligned(&self.buf.dict[..len as usize - first]);
         } else if !fits {
             // (Dynamic codes that overflow the output: in practice, never.)
             self.bits.restore(saved);
             self.write_block(true);
         }
 
+        // The 16-byte margin reserved above `self.bits.limit` holds any trailer or sync block.
+        self.bits.limit += 16;
         match flush {
             Flush::None => {}
             Flush::Finish => {
                 self.bits.align();
-                if self.options.format == Format::Zlib {
-                    for byte in self.adler32.to_be_bytes() {
-                        self.bits.write(u32::from(byte), 8);
+                match self.options.format {
+                    Format::Zlib => {
+                        for byte in self.adler32.to_be_bytes() {
+                            self.bits.write(u32::from(byte), 8);
+                        }
                     }
+                    Format::Gzip => {
+                        for byte in self.crc32.to_le_bytes() {
+                            self.bits.write(u32::from(byte), 8);
+                        }
+                        for byte in self.total_in.to_le_bytes() {
+                            self.bits.write(u32::from(byte), 8);
+                        }
+                    }
+                    Format::Raw => {}
                 }
             }
             Flush::Sync | Flush::Full => {
@@ -513,14 +728,13 @@ impl Compressor {
                 self.bits.write(0xFFFF, 16);
             }
         }
-        debug_assert!(self.bits.out.len() < self.bits.limit);
+        debug_assert!(self.bits.out.len() <= self.bits.limit);
 
         self.litlen.counts.fill(0);
         self.dist.counts.fill(0);
-        self.lz.clear();
+        self.lz.clear(&mut self.buf.codes);
         self.block_start = self.block_start.wrapping_add(self.block_len);
         self.block_len = 0;
-        self.blocks_written += 1;
     }
 
     /// Writes the block's header and codes in the fixed codes or codes of its own, and says
@@ -630,7 +844,7 @@ impl Compressor {
 
     /// Writes the block's LZ codes and its end, and says whether they fitted.
     fn write_lz_codes(&mut self) -> bool {
-        let codes = &self.lz.codes[..self.lz.pos];
+        let codes = &self.buf.codes[..self.lz.pos];
         let (bits, litlen, dist) = (&mut self.bits, &self.litlen, &self.dist);
         let mut i = 0;
         let mut flags = 1u32;
@@ -700,7 +914,7 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 
 /// The output, written a bit at a time, least significant first, with room for no more than
 /// `limit` bytes: bytes past it are dropped, which the block writer detects.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BitWriter {
     out: Vec<u8>,
     limit: usize,
@@ -717,6 +931,13 @@ struct Saved {
 }
 
 impl BitWriter {
+    fn clear(&mut self) {
+        self.out.clear();
+        self.limit = 0;
+        self.buffer = 0;
+        self.count = 0;
+    }
+
     #[inline]
     fn write(&mut self, bits: u32, len: u32) {
         debug_assert!(u64::from(bits) < 1u64 << len);
@@ -766,21 +987,18 @@ impl BitWriter {
     }
 }
 
-/// A block's LZ codes: a literal is its byte, and a match three bytes (its length less 3 and
-/// its distance less 1), with a flag byte before every eight codes saying which are matches.
-struct LzCodes {
-    codes: Vec<u8>,
-    /// Where the next code goes, where the current flag byte is, and how many codes it has
-    /// room for.
+/// Cursor into `Buffers::codes`: where the next code goes, where the current flag byte is,
+/// and how many codes it has room for.
+#[derive(Clone, Copy)]
+struct LzCursor {
     pos: usize,
     flags_pos: usize,
     flags_left: u32,
 }
 
-impl LzCodes {
-    fn new() -> LzCodes {
-        LzCodes {
-            codes: vec![0; LZ_CODES_SIZE],
+impl LzCursor {
+    fn new() -> LzCursor {
+        LzCursor {
             pos: 1,
             flags_pos: 0,
             flags_left: 8,
@@ -788,18 +1006,18 @@ impl LzCodes {
     }
 
     #[inline]
-    fn push_literal(&mut self, literal: u8) {
-        self.codes[self.pos] = literal;
+    fn push_literal(&mut self, codes: &mut [u8; LZ_CODES_SIZE], literal: u8) {
+        codes[self.pos] = literal;
         self.pos += 1;
-        self.codes[self.flags_pos] >>= 1;
+        codes[self.flags_pos] >>= 1;
         self.next_flag();
     }
 
     #[inline]
-    fn push_match(&mut self, len: u8, dist: u16) {
-        self.codes[self.pos..self.pos + 3].copy_from_slice(&[len, dist as u8, (dist >> 8) as u8]);
+    fn push_match(&mut self, codes: &mut [u8; LZ_CODES_SIZE], len: u8, dist: u16) {
+        codes[self.pos..self.pos + 3].copy_from_slice(&[len, dist as u8, (dist >> 8) as u8]);
         self.pos += 3;
-        self.codes[self.flags_pos] = (self.codes[self.flags_pos] >> 1) | 0x80;
+        codes[self.flags_pos] = (codes[self.flags_pos] >> 1) | 0x80;
         self.next_flag();
     }
 
@@ -814,13 +1032,14 @@ impl LzCodes {
     }
 
     /// Moves the last flag byte's flags to its low bits, and drops it if it has none.
-    fn close(&mut self) {
-        let flags = &mut self.codes[self.flags_pos];
+    fn close(&mut self, codes: &mut [u8; LZ_CODES_SIZE]) {
+        let flags = &mut codes[self.flags_pos];
         *flags = (u32::from(*flags) >> self.flags_left) as u8;
         self.pos -= usize::from(self.flags_left == 8);
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self, codes: &mut [u8; LZ_CODES_SIZE]) {
+        codes[0] = 0;
         self.pos = 1;
         self.flags_pos = 0;
         self.flags_left = 8;
@@ -886,6 +1105,7 @@ const MAX_SUPPORTED_CODE_LEN: usize = 32;
 
 /// One of a block's three Huffman codes: the symbol counts it is built from, and its codes
 /// (bit-reversed, ready to write) and their lengths.
+#[derive(Clone)]
 struct HuffmanTable<const N: usize> {
     counts: [u16; N],
     codes: [u16; N],
