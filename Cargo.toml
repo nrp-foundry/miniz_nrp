@@ -1,7 +1,7 @@
 [package]
 name = "miniz_nrp"
 description = "zlib, gzip and DEFLATE compression in pure, safe Rust: a native port of miniz, bit-identical to it at every level."
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

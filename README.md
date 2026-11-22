@@ -29,7 +29,7 @@ and rejects exactly the streams miniz does.
 
 ```toml
 [dependencies]
-miniz_nrp = "0.2"
+miniz_nrp = "0.3"
 ```
 
 ## Quick start
