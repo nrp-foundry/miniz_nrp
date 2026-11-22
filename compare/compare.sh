@@ -30,7 +30,7 @@ rust=$(cd "$here" && cargo metadata --format-version 1 --no-deps 2>/dev/null | s
 
 # (The header its build would make, and no .zip code, which is not ported.)
 mkdir -p "$tmp/miniz" && echo "#define MINIZ_EXPORT" > "$tmp/miniz/miniz_export.h" || exit 2
-${CC:-cc} -O2 -DMINIZ_NO_ARCHIVE_APIS -I "$tmp/miniz" -I "$source" "$here/compare/dump_miniz.c" "$source/miniz.c" "$source/miniz_tdef.c" "$source/miniz_tinfl.c" -o "$tmp/dump-miniz" || exit 2
+${CC:-cc} -O2 -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_HAS_64BIT_REGISTERS=1 -I "$tmp/miniz" -I "$source" "$here/compare/dump_miniz.c" "$source/miniz.c" "$source/miniz_tdef.c" "$source/miniz_tinfl.c" -o "$tmp/dump-miniz" || exit 2
 
 bad=0
 for what in $dumps; do
