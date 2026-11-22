@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+- **Gzip, preset dictionaries, streaming decompression and `std::io` adapters.** Added
+  `Format::Gzip` (RFC 1952), preset dictionary compression and decompression
+  (`compress_with_dict`, `decompress_with_dict`), a resumable 32 KiB circular-window
+  `Decompressor`, and (under the default `std` feature)
+  `io::{ZlibEncoder, ZlibDecoder, DeflateEncoder, DeflateDecoder, GzipEncoder, GzipDecoder}`
+  implementing `std::io::{Read, Write}`.
+
+- **`#![no_std]` support and buffer-reusing APIs.** Disabling default features builds with
+  `#![no_std]` and `alloc`. Added `Compressor::reset` and `reset_with`, `compress_into`,
+  `decompress_into`, `decompress_slice`, and `const fn compress_bound`.
+
+- **Security and performance improvements.** Closed a crafted zero-length Huffman slow-path
+  loop in `inflate` so streams exceeding `max_output_len` fail immediately with
+  `DecompressError::OutputTooLarge` without allocating, consolidated `Compressor` state into a
+  single `Box` allocation, added slice-by-8 CRC-32 tables and doubling periodic match copies,
+  and replaced `blocks_written: u32` wrap tracking with `wrote_header: bool`.
+
+- Output is unchanged, checked against miniz on 30,000 sources (809 MB).
+
 ## 0.2.1
 
 - **Stricter lints, enforced in CI.** `Cargo.toml` turns on clippy's pedantic group for every
