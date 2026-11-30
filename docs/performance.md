@@ -35,6 +35,19 @@ through its window and hash chains before deciding to store the block; that is k
 decides where the blocks end. The higher levels are slow on the text-like data because its
 small vocabulary fills the hash chains with candidates.
 
+## Allocation reuse & `.zip` archive optimizations
+
+- **Buffer reuse on hot paths.** `compress_into` and `decompress_into` reuse an existing
+  `Vec<u8>` capacity, `decompress_slice` decodes directly into a caller-provided `&mut [u8]`
+  with zero heap allocations, and `Compressor::reset_with` / `Decompressor::reset` reuse the
+  boxed window and Huffman/hash tables across streams.
+- **Slice-by-8 CRC-32.** `crc32` and `crc32_update` process eight bytes per iteration via
+  8 KiB lookup tables (usable in `const` contexts as well as runtime `.zip` and gzip checks).
+- **Multi-entry `.zip` state reuse.** `ZipWriter` and `ZipStreamWriter` lazily allocate a
+  single raw-DEFLATE `Compressor` and reset it across entries (`Level::NONE` writes `Stored`
+  entries directly without allocating a `Compressor` at all), while `ZipReader::extract_into`
+  and `ZipStreamReader::extract_into` reuse output buffers and streaming `Decompressor` state.
+
 ## Compared with 0.1
 
 Version 0.2 rewrote the crate as idiomatic Rust. Measured alternately with 0.1 on the same

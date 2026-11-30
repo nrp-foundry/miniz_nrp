@@ -21,12 +21,20 @@ jobs:
         with:
           toolchain: "1.100"
           components: rustfmt, clippy
+          targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Formatting
         run: cargo fmt --check
+      - name: Bare-metal & Wasm no_std check
+        run: |
+          cargo check --no-default-features --target thumbv7em-none-eabihf
+          cargo check --no-default-features --target wasm32-unknown-unknown
+          cargo check --no-default-features --features zip --target thumbv7em-none-eabihf
+          cargo check --no-default-features --features zip --target wasm32-unknown-unknown
       - name: Clippy
         run: |
           cargo clippy --no-default-features --lib -- -D warnings
+          cargo clippy --no-default-features --features zip --lib -- -D warnings
           cargo clippy --release --all-targets --all-features -- -D warnings
       - name: Documentation
         run: cargo doc --no-deps --all-features

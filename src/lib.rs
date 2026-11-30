@@ -19,6 +19,10 @@
 //!   (with the default `std` feature) provides [`std::io::Read`] and [`std::io::Write`]
 //!   streaming adapters.
 //!
+//! - [`zip`] (with the default `zip` feature) reads and writes `.zip` archives on in-memory
+//!   slices and `Vec<u8>` in `#![no_std]` + `alloc` environments, and over
+//!   `std::io::{Read, Seek, Write}` streams and file paths when `std` is also enabled.
+//!
 //! - [`adler32`] and [`crc32`] compute the two checksums (including in `const` contexts), and
 //!   their `_update` forms continue one.
 //!
@@ -31,6 +35,7 @@
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -39,8 +44,11 @@ extern crate alloc;
 mod deflate;
 mod inflate;
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod io;
 mod tables;
+#[cfg(feature = "zip")]
+pub mod zip;
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -1075,11 +1083,11 @@ mod tests {
 }
 
 /// The README's examples, compiled and run as doctests.
-#[cfg(all(doctest, feature = "std"))]
+#[cfg(all(doctest, feature = "std", feature = "zip"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
 /// The Guide's examples, compiled and run as doctests.
-#[cfg(all(doctest, feature = "std"))]
+#[cfg(all(doctest, feature = "std", feature = "zip"))]
 #[doc = include_str!("../docs/guide.md")]
 struct GuideDoctests;
