@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+
+- **`.zip` archives.** Added `miniz_nrp::zip` (`ZipReader`, `ZipWriter`, CRC-32 checks, Zip64
+  metadata, and `ZipEntry::sanitized_name` against Zip-Slip paths), working in `#![no_std]` +
+  `alloc`, plus `ZipStreamReader` and `ZipStreamWriter` over `std::io` with `std`. Added the
+  `std` and `zip` features (both on by default) and the `zip_archive` example. Compressed
+  output is unchanged.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/miniz_nrp>.
+
 ## 0.3.0
 
 - **Gzip, preset dictionaries, streaming decompression and `std::io` adapters.** Added
@@ -59,4 +73,4 @@
 ## 0.1.0
 
 - First release: miniz's compressor and decompressor, moved out of
-  [rustbcx](https://github.com/OctoKeights/rustbcx), where it was `rustbcx::miniz`.
+  [rustbcx](https://github.com/nrp-foundry/rustbcx), where it was `rustbcx::miniz`.
